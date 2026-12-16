@@ -37,6 +37,9 @@ This wrapper fixes all three:
   problem (Blackwell works out of the box)
 * streams audio per sentence, with decimal-safe, CJK-aware sentence splitting
   ("17.3 degrees" stays one utterance; 。！？ split without needing spaces)
+* accepts **streamed text** from Home Assistant, so an LLM reply is spoken
+  while it is still being generated: speech starts after the first sentence
+  instead of after the last
 
 It is originally written code (~230 lines), not a fork of an existing wrapper.
 
@@ -53,7 +56,17 @@ synthesizing. For `z*` voices only, the sentence first goes through misaki's
 `ZHG2P`, the result is filtered to Kokoro's `VOCAB`, and it enters the model via
 `is_phonemes=True`, bypassing espeak-ng entirely. Everything else phonemizes
 through espeak in the voice's own language. A `Semaphore(1)` serializes GPU work
-so concurrent requests queue instead of thrashing VRAM.
+per sentence, so concurrent requests queue instead of thrashing VRAM.
+
+Streamed text input: the server advertises `supports_synthesize_streaming`, so
+Home Assistant sends `synthesize-start`, the reply as `synthesize-chunk` events
+while the LLM writes it, a plain `synthesize` repeating the whole text (for
+servers that can't stream; ignored here), then `synthesize-stop`. Each complete
+sentence is spoken as soon as it has arrived. A `.`/`!`/`?` only ends a
+sentence once the whitespace after it is in, so a decimal split across chunks
+("17." + "3") stays whole. `synthesize-stop` flushes the rest, then the server
+answers `audio-stop` and `synthesize-stopped`. The audio is identical to the
+one-shot path for the same text.
 
 ## Run
 
@@ -76,6 +89,7 @@ The image bundles the model pack (~350 MB). Startup log should show:
     misaki Chinese G2P loaded (tonal)
     active providers: ['CUDAExecutionProvider', 'CPUExecutionProvider']
     Advertising languages: cmn, en, en-GB, en-US, ..., zh, zh-CN
+    Streaming text input: on
     Ready — listening on tcp://0.0.0.0:10210
 
 CPU-only: set `ONNX_PROVIDER=CPUExecutionProvider` and drop the nvidia
@@ -87,6 +101,14 @@ Settings → Devices & services → Add integration → Wyoming Protocol →
 host + port 10210. In a pipeline: TTS `kokoro`, pick a voice
 (EN: `af_heart`, `am_michael`; ZH: `zf_xiaoxiao`, `zm_yunxi`; also ja/fr/es/hi/it/pt).
 Voice is per-pipeline, so one container serves all your languages.
+
+Streaming needs a conversation agent that streams its reply. Home Assistant
+reads the server's capabilities when it sets up the integration, so after
+upgrading from a version without streaming, **reload the Wyoming integration
+entry** (or restart Home Assistant) before expecting it. Each request is then
+logged as `stream voice=... sentences=N first_audio=...ms tts=...ms`.
+`first_audio` counts from the start of the stream and so includes waiting for
+the LLM's first sentence; `tts` is the server's own share.
 
 ### Screenshots
 
@@ -101,6 +123,7 @@ _To be added._
 |---|---|---|
 | `KOKORO_VOICE` | `zf_xiaoxiao` | fallback when client sends no voice |
 | `KOKORO_SPEED` | `1.0` | 0.5–2.0, global |
+| `KOKORO_STREAMING` | `true` | `false` stops advertising streamed text input; HA then sends whole replies |
 | `ONNX_PROVIDER` | `CUDAExecutionProvider` | or `CPUExecutionProvider` |
 | `URI` | `tcp://0.0.0.0:10210` | |
 
@@ -109,7 +132,11 @@ _To be added._
 * Abbreviations mid-sentence ("e.g.", "Dr.") still cause a sentence split.
 * English words embedded in Chinese sentences go through a bridge phonemizer
   and can sound approximate.
-* One synthesis at a time (Semaphore(1)); concurrent requests queue.
+* One sentence is synthesized at a time (Semaphore(1)); concurrent requests
+  take turns per sentence.
+* A sentence that ends in markdown (`**Done.** Next...`) isn't split there,
+  because the terminator isn't followed by whitespace. It is still spoken, just
+  joined to the next sentence.
 * `KOKORO_SPEED` is global, not per-voice.
 
 ## Credits
